@@ -16,6 +16,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class VoucherController extends Controller
@@ -58,11 +59,13 @@ class VoucherController extends Controller
      */
     public function store(Request $request)
     {
+        $this->checkPermission(self::WRITE_PERMISSION);
+
         $request->validate([
             'memo' => 'nullable|string|max:191',
             'code' => 'required|string|alpha_dash|max:36|min:4|unique:vouchers',
             'uses' => 'required|numeric|max:2147483647|min:1',
-            'credits' => 'required|numeric|between:0,99999999',
+            'credits' => 'required|numeric|min:0.01|max:9223372036854775',
             'expires_at' => 'nullable|multiple_date_format:d-m-Y H:i:s,d-m-Y|after:now|before:10 years',
         ]);
 
@@ -106,11 +109,13 @@ class VoucherController extends Controller
      */
     public function update(Request $request, Voucher $voucher)
     {
+        $this->checkPermission(self::WRITE_PERMISSION);
+
         $request->validate([
             'memo' => 'nullable|string|max:191',
             'code' => "required|string|alpha_dash|max:36|min:4|unique:vouchers,code,{$voucher->id}",
             'uses' => 'required|numeric|max:2147483647|min:1',
-            'credits' => 'required|numeric|between:0,99999999',
+            'credits' => 'required|numeric|min:0.01|max:9223372036854775',
             'expires_at' => 'nullable|multiple_date_format:d-m-Y H:i:s,d-m-Y|after:now|before:10 years',
         ]);
 
@@ -150,58 +155,71 @@ class VoucherController extends Controller
      *
      * @throws ValidationException
      */
-    public function redeem(Request $request, GeneralSettings $general_settings)
+    public function redeem(Request $request, GeneralSettings $general_settings, CurrencyHelper $currencyHelper)
     {
         //general validations
         $request->validate([
             'code' => 'required|exists:vouchers,code',
         ]);
 
-        //get voucher by code
-        $voucher = Voucher::where('code', '=', $request->input('code'))->firstOrFail();
+        $user = $request->user();
+        $code = $request->input('code');
 
-        //extra validations
-        if ($voucher->getStatus() == 'USES_LIMIT_REACHED') {
-            throw ValidationException::withMessages([
-                'code' => __('This voucher has reached the maximum amount of uses'),
-            ]);
-        }
+        //Run the redeem flow in a transaction with a row lock on the voucher
+        $voucher = DB::transaction(function () use ($user, $code, $general_settings) {
+            //get voucher by code
+            $voucher = Voucher::where('code', '=', $code)->lockForUpdate()->firstOrFail();
 
-        if ($voucher->getStatus() == 'EXPIRED') {
-            throw ValidationException::withMessages([
-                'code' => __('This voucher has expired'),
-            ]);
-        }
+            //extra validations
+            if ($voucher->getStatus() == 'USES_LIMIT_REACHED') {
+                throw ValidationException::withMessages([
+                    'code' => __('This voucher has reached the maximum amount of uses'),
+                ]);
+            }
 
-        if (! $request->user()->vouchers()->where('id', '=', $voucher->id)->get()->isEmpty()) {
-            throw ValidationException::withMessages([
-                'code' => __('You already redeemed this voucher code'),
-            ]);
-        }
+            if ($voucher->getStatus() == 'EXPIRED') {
+                throw ValidationException::withMessages([
+                    'code' => __('This voucher has expired'),
+                ]);
+            }
 
-        if ($request->user()->credits + $voucher->credits >= 99999999) {
-            throw ValidationException::withMessages([
-                'code' => "You can't redeem this voucher because you would exceed the  limit of " . $general_settings->credits_display_name,
-            ]);
-        }
+            if ($user->vouchers()->where('id', '=', $voucher->id)->exists()) {
+                throw ValidationException::withMessages([
+                    'code' => __('You already redeemed this voucher code'),
+                ]);
+            }
 
-        //redeem voucher
-        $voucher->redeem($request->user());
+            //re-read the user inside the lock
+            $userCredits = $user->fresh()->credits;
+
+            if ($userCredits + $voucher->credits >= 99999999) {
+                throw ValidationException::withMessages([
+                    'code' => "You can't redeem this voucher because you would exceed the  limit of " . $general_settings->credits_display_name,
+                ]);
+            }
+
+            //redeem voucher
+            $voucher->redeem($user);
+
+            return $voucher;
+        });
 
         event(new UserUpdateCreditsEvent($request->user()));
 
         return response()->json([
-            'success' => "{$voucher->credits} ". $general_settings->credits_display_name .' '.__('have been added to your balance!'),
+            'success' => $currencyHelper->formatForDisplay($voucher->credits) . ' ' . $general_settings->credits_display_name . ' ' . __('have been added to your balance!'),
         ]);
     }
 
     public function usersDataTable(Voucher $voucher)
     {
+        $this->checkPermission(self::READ_PERMISSION);
+
         $users = $voucher->users();
 
         return datatables($users)
             ->editColumn('name', function (User $user) {
-                return '<a class="text-info" target="_blank" href="'.route('admin.users.show', $user->id).'">'.$user->name.'</a>';
+                return '<a class="text-info" target="_blank" href="'.route('admin.users.show', $user->id).'">'.e($user->name).'</a>';
             })
             ->addColumn('credits', function (User $user, CurrencyHelper $currencyHelper) {
                 return '<i class="mr-2 fas fa-coins"></i> '. $currencyHelper->formatForDisplay($user->credits);
@@ -215,6 +233,8 @@ class VoucherController extends Controller
 
     public function dataTable()
     {
+        $this->checkAnyPermission([self::READ_PERMISSION, self::WRITE_PERMISSION]);
+
         $query = Voucher::selectRaw('
             vouchers.*,
             CASE
@@ -230,7 +250,7 @@ class VoucherController extends Controller
                             <a data-content="'.__('Users').'" data-toggle="popover" data-trigger="hover" data-placement="top" href="'.route('admin.vouchers.users', $voucher->id).'" class="mr-1 btn btn-sm btn-primary"><i class="fas fa-users"></i></a>
                             <a data-content="'.__('Edit').'" data-toggle="popover" data-trigger="hover" data-placement="top" href="'.route('admin.vouchers.edit', $voucher->id).'" class="mr-1 btn btn-sm btn-info"><i class="fas fa-pen"></i></a>
 
-                           <form class="d-inline" onsubmit="return submitResult();" method="post" action="'.route('admin.vouchers.destroy', $voucher->id).'">
+                           <form class="d-inline" onsubmit="return submitResult(this);" method="post" action="'.route('admin.vouchers.destroy', $voucher->id).'">
                             '.csrf_field().'
                             '.method_field('DELETE').'
                            <button data-content="'.__('Delete').'" data-toggle="popover" data-trigger="hover" data-placement="top" class="mr-1 btn btn-sm btn-danger"><i class="fas fa-trash"></i></button>

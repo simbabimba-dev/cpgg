@@ -7,10 +7,12 @@ use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\QueryException;
+use Illuminate\Validation\ValidationException;
 use Spatie\Activitylog\LogOptions;
+use Spatie\Activitylog\Models\Activity;
 use Spatie\Activitylog\Traits\CausesActivity;
 use Spatie\Activitylog\Traits\LogsActivity;
-use Exception;
 
 /**
  * Class Voucher
@@ -18,6 +20,34 @@ use Exception;
 class Voucher extends Model
 {
     use HasFactory, LogsActivity, CausesActivity;
+
+    public function tapActivity(Activity $activity, string $eventName): void
+    {
+        $properties = $activity->properties?->toArray() ?? [];
+
+        foreach (['attributes', 'old'] as $section) {
+            if (!isset($properties[$section]) || !is_array($properties[$section])) {
+                continue;
+            }
+
+            if (array_key_exists('credits', $properties[$section]) && is_numeric($properties[$section]['credits'])) {
+                $properties[$section]['credits'] = Currency::convertForDisplay((float) $properties[$section]['credits']);
+            }
+        }
+
+        $activity->properties = $properties;
+
+        // If the voucher is being updated or deleted (e.g. auto-deleted after use)
+        // by a user who doesn't have the permission to manually edit vouchers,
+        // we remove the causer so it's treated as a system action.
+        if ($eventName === 'updated' || $eventName === 'deleted') {
+            $causer = $activity->causer;
+            if ($causer instanceof \App\Models\User && !$causer->can('admin.voucher.write')) {
+                $activity->causer_id = null;
+                $activity->causer_type = null;
+            }
+        }
+    }
 
     public function getActivitylogOptions(): LogOptions
     {
@@ -122,7 +152,7 @@ class Voucher extends Model
      * @param  User  $user
      * @return float
      *
-     * @throws Exception
+     * @throws ValidationException
      */
     public function redeem(User $user)
     {
@@ -130,7 +160,20 @@ class Voucher extends Model
             $user->increment('credits', $this->credits);
             $this->users()->attach($user);
             $this->logRedeem($user);
-        } catch (Exception $exception) {
+
+            // Check if we should delete the voucher immediately
+            $voucherSettings = resolve(\App\Settings\VoucherSettings::class);
+            if ($voucherSettings->delete_voucher_on_uses_reached && $this->used >= $this->uses) {
+                $this->delete();
+            }
+        } catch (QueryException $exception) {
+            //duplicate redemption blocked by the unique constraint
+            if ($this->users()->where('id', '=', $user->id)->exists()) {
+                throw ValidationException::withMessages([
+                    'code' => __('You already redeemed this voucher code'),
+                ]);
+            }
+
             throw $exception;
         }
 
